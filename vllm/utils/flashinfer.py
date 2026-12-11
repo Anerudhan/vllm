@@ -175,7 +175,11 @@ def has_flashinfer_bf16_gemm() -> bool:
 def has_flashinfer_batch_invariant_gemm() -> bool:
     """Return whether FlashInfer's batch-invariant BF16 GEMM
     (`mm_bf16(..., batch_invariant=True)`) can run on this device: SM10x."""
-    return has_flashinfer() and current_platform.is_device_capability_family(100)
+    return (
+        envs.VLLM_BI_FLASHINFER_GEMM
+        and has_flashinfer()
+        and current_platform.is_device_capability_family(100)
+    )
 
 
 @functools.cache
@@ -1332,8 +1336,13 @@ if has_flashinfer():
     ) -> torch.Tensor:
         from flashinfer import mm_bf16
 
-        # The flag replaces the backends with one specified kernel class, which
-        # accepts only backend="auto" (mm_bf16 defaults to "cudnn").
+        # Contiguous views can still start at an unaligned storage offset.
+        if not (weight.is_contiguous() or weight.t().is_contiguous()) or (
+            weight.data_ptr() % 16
+        ):
+            weight = weight.clone(memory_format=torch.contiguous_format)
+        if bias is not None and (not bias.is_contiguous() or bias.data_ptr() % 16):
+            bias = bias.clone(memory_format=torch.contiguous_format)
         return mm_bf16(
             x,
             weight.t(),

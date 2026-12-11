@@ -773,6 +773,15 @@ def mean_dim(
 
 
 def mm_batch_invariant(a, b, bias=None):
+    if (
+        _USE_FLASHINFER_GEMM
+        and a.dtype == b.dtype == torch.bfloat16
+        and a.shape[1] > 0
+        and b.shape[1] > 0
+        and a.shape[1] % 8 == b.shape[1] % 8 == 0
+        and (bias is None or bias.dtype == torch.bfloat16)
+    ):
+        return torch.ops.vllm.flashinfer_mm_bf16_batch_invariant(a, b.t(), bias)
     if a.device.type == "xpu":
         # The descriptor kernel reads the bias at unit stride.
         if bias is not None:
@@ -1147,23 +1156,9 @@ def rms_norm_batch_invariant(
 def linear_batch_invariant(input, weight, bias=None):
     if bias is not None:
         bias = bias.expand(weight.shape[0])
-    x = input.reshape(-1, input.shape[-1])
-    # FlashInfer's class takes bf16 operands and a row-major (N, K) weight with
-    # N, K multiples of 8. The test never reads the row count, so a layer runs
-    # one kernel whatever the batch.
-    if (
-        _USE_FLASHINFER_GEMM
-        and input.dtype == weight.dtype == torch.bfloat16
-        and (bias is None or bias.dtype == torch.bfloat16)
-        and weight.is_contiguous()
-        and weight.shape[0] % 8 == 0
-        and weight.shape[1] % 8 == 0
-    ):
-        output = torch.ops.vllm.flashinfer_mm_bf16_batch_invariant(
-            x.contiguous(), weight, None if bias is None else bias.contiguous()
-        )
-    else:
-        output = mm_batch_invariant(x, weight.t(), bias=bias)
+    output = mm_batch_invariant(
+        input.reshape(-1, input.shape[-1]), weight.t(), bias=bias
+    )
     return output.view(*input.shape[:-1], output.shape[-1])
 
 
@@ -1374,7 +1369,7 @@ _fp32_num_stages = 3
 _BLOCK_SIZES_RESOLVED = False
 _NUM_SMS: int = 0
 # Set once when the mode is enabled; a plain global is a constant to Dynamo,
-# so linear_batch_invariant can read it inside compiled forwards.
+# so mm_batch_invariant can read it inside compiled forwards.
 _USE_FLASHINFER_GEMM = False
 
 
