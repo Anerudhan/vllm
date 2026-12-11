@@ -161,9 +161,12 @@ When batch invariance is enabled, vLLM:
 6. Splits the LoRA shrink reduction into 8 fixed K chunks that are summed in a fixed order instead of with atomics
 7. Uses separate shrink and expand kernels for MoE LoRA, keeping the reduction and output-rounding path independent of batch size.
 8. On CUDA, prefers a batch-invariant mixed-precision linear kernel (Humming) for weight-only quantized layers; when none is available, compressed-tensors WNA16 layers unpack the weight and use the batch-invariant matmul
-9. On SM100, SM103 and SM107, runs the bf16 unquantized linear layers and the bf16 LM head on FlashInfer's
-   batch-invariant GEMM (`mm_bf16(..., batch_invariant=True)`) instead of the Triton persistent matmul. It computes the
-   same bits as the Triton kernel; the FlashInfer autotune pass at startup compiles its kernels before CUDA graph capture.
+9. On SM100, SM103 and SM107, the batch-invariant matmul helper uses FlashInfer for BF16
+   inputs when K and N are multiples of eight and any fused bias is BF16. This includes
+   unquantized linear layers and the BF16 LM head. The FlashInfer autotune pass compiles
+   kernels before CUDA graph capture. Set `VLLM_BI_FLASHINFER_GEMM=0` before launch to
+   run the Triton baseline. Compare log probabilities on the same tokens when switching
+   backends, since the accumulation order can differ.
 
 For multimodal vision attention, `VLLM_BATCH_INVARIANT=1` disables Split-KV when
 the `FLASH_ATTN` encoder backend uses FlashAttention 3 on Hopper. On B200,

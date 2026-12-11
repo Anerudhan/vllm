@@ -260,7 +260,7 @@ def test_flashinfer_linear_matches_triton_bits(n, k, with_bias):
     for m in (1, 257):
         x = torch.randn((m, k), dtype=torch.bfloat16, device=DEVICE_TYPE)
         flashinfer_out = torch.ops.vllm.flashinfer_mm_bf16_batch_invariant(x, w, b)
-        triton_out = mm_batch_invariant(x, w.t(), bias=b)
+        triton_out = matmul_persistent(x, w.t(), bias=b)
         assert torch.equal(flashinfer_out, triton_out), f"M={m}"
 
 
@@ -280,3 +280,40 @@ def test_flashinfer_linear_batch_invariance(with_bias, monkeypatch):
     for m in (1, 7, 64, 300):
         rows = linear_batch_invariant(x.reshape(-1, k)[:m], w, b)
         assert torch.equal(rows, flat[:m]), f"M={m}"
+
+
+@skip_unsupported
+@requires_flashinfer_gemm
+@pytest.mark.usefixtures("batch_invariant_mode")
+@pytest.mark.parametrize("with_bias", [False, True])
+@pytest.mark.parametrize("layout", ["row", "column", "strided", "offset"])
+def test_flashinfer_mm_batch_invariant_views(layout, with_bias):
+    k, n = 128, 64
+    w, bias = _flashinfer_weights(n, k, with_bias)
+    b = w.t()
+    if layout == "row":
+        b = b.contiguous()
+    elif layout == "strided":
+        b = torch.stack((b, b), dim=-1)[..., 1]
+    elif layout == "offset":
+        b = torch.nn.functional.pad(b.flatten(), (1, 0))[1:].view(k, n)
+    x = torch.randn((17, k + 1), dtype=w.dtype, device=w.device)[:, 1:]
+    if bias is not None:
+        bias = torch.stack((bias, bias), dim=1)[:, 1]
+
+    expected = torch.ops.vllm.flashinfer_mm_bf16_batch_invariant(
+        x.contiguous(), w, None if bias is None else bias.contiguous()
+    )
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CPU]
+    ) as prof:
+        for m in (1, 7, 17):
+            if bias is None:
+                out = mm_batch_invariant(x[:m], b)
+            else:
+                out = bi.addmm_batch_invariant(bias, x[:m], b)
+            assert torch.equal(out, expected[:m])
+    assert any(
+        event.key == "vllm::flashinfer_mm_bf16_batch_invariant"
+        for event in prof.key_averages()
+    )
